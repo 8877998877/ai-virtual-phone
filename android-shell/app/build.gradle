@@ -3,9 +3,24 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-// 签名：CI 里通过环境变量注入 keystore（见 android-shell/README.md）；
-// 没有配置时 release 构建产出未签名 APK，debug 构建始终可直接安装测试。
+// 签名：CI 里通过环境变量注入 keystore（见 android-shell/README.md）。
+// 四个签名变量要么全部提供（产出正式签名的 release APK），要么全部不提供
+// （release 构建产出未签名 APK）；只给一部分会直接报错，避免悄悄产出未签名包。
+// debug 构建始终使用调试签名，可直接安装测试。
 def ksFile = System.getenv("SHELL_KEYSTORE_FILE")
+def ksPassword = System.getenv("SHELL_KEYSTORE_PASSWORD")
+def ksKeyAlias = System.getenv("SHELL_KEY_ALIAS")
+def ksKeyPassword = System.getenv("SHELL_KEY_PASSWORD")
+def signingValues = [ksFile, ksPassword, ksKeyAlias, ksKeyPassword]
+def hasReleaseSigning = signingValues.every { it }
+if (!hasReleaseSigning && signingValues.any { it }) {
+    throw new GradleException(
+        "Release 签名配置不完整：SHELL_KEYSTORE_FILE、SHELL_KEYSTORE_PASSWORD、" +
+        "SHELL_KEY_ALIAS、SHELL_KEY_PASSWORD 需要同时提供。")
+}
+if (hasReleaseSigning && !file(ksFile).isFile()) {
+    throw new GradleException("SHELL_KEYSTORE_FILE 指向的密钥库文件不存在。")
+}
 def siteUrl = (System.getenv("SHELL_SITE_URL") ?: "https://example.invalid").replaceAll('/+$', '')
 
 android {
@@ -23,13 +38,16 @@ android {
 
     buildFeatures { buildConfig true }
 
-    if (ksFile) {
+    if (hasReleaseSigning) {
         signingConfigs {
             release {
                 storeFile file(ksFile)
-                storePassword System.getenv("SHELL_KEYSTORE_PASSWORD")
-                keyAlias System.getenv("SHELL_KEY_ALIAS")
-                keyPassword System.getenv("SHELL_KEY_PASSWORD")
+                storePassword ksPassword
+                keyAlias ksKeyAlias
+                keyPassword ksKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
             }
         }
     }
@@ -37,7 +55,7 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            if (ksFile) signingConfig signingConfigs.release
+            if (hasReleaseSigning) signingConfig signingConfigs.release
         }
     }
     compileOptions {
