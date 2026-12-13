@@ -27,30 +27,63 @@
 2. GitHub 仓库页 → **Actions** → **Build Android Shell APK** → **Run workflow**。
    （改动 `android-shell/**` 并推到 main 也会自动触发。）
 3. 跑完后在该次运行的 **Artifacts** 里下载：
-   - `float-shell-debug` —— debug 签名，**下载即可直接安装**，日常自用选这个；
-   - `float-shell-release` —— 未配置签名密钥时是未签名包（装不了），配置后是正式签名包。
+   - `float-shell-debug` —— debug 签名，**下载即可直接安装**，临时测试用；
+   - `float-shell-release` —— 配置了下方签名 Secrets 时是正式签名包（长期使用选这个）；
+     未配置时是未签名包（装不了）。
 
-### 正式签名（可选，想长期分发再做）
+### 正式签名（推荐，想长期使用或覆盖更新就做）
 
-本地生成一个密钥库（一次性）：
+**第 1 步：生成密钥（无需安装任何工具）**
+
+打开 <https://apk-signing-configuration.netlify.app>，点「生成签名密钥」。密钥在你自己的浏览器里生成，
+页面禁止一切网络请求，可以断网使用。生成后：
+
+- 下载 `floatshell-release.jks`（签名密钥文件）和「备份说明 .txt」（含别名、密码、证书指纹），
+  **一起加密保存**（见下方「密钥保管」）；
+- 页面上会直接显示四个 Secret 的值，逐个点「复制」即可。
+
+<details>
+<summary>也可以用 keytool 在本地生成（需要已安装 JDK）</summary>
 
 ```bash
-keytool -genkeypair -v -keystore shell.keystore -alias floatshell \
-  -keyalg RSA -keysize 2048 -validity 10000
-base64 -w0 shell.keystore   # 得到一长串 base64
+keytool -genkeypair -v -keystore floatshell-release.jks -storetype PKCS12 \
+  -alias floatshell -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 floatshell-release.jks   # 得到一长串 base64（macOS 用 base64 -i floatshell-release.jks）
 ```
 
-在仓库 **Settings → Secrets and variables → Actions** 添加四个 Secret：
+PKCS12 格式下密钥密码与密钥库密码相同。
+</details>
+
+**第 2 步：填写 GitHub Secrets**
+
+仓库 **Settings → Secrets and variables → Actions → Secrets → New repository secret**，新建四个 Secret：
 
 | Secret | 内容 |
 | --- | --- |
-| `SHELL_KEYSTORE_BASE64` | 上面 base64 输出 |
+| `SHELL_KEYSTORE_BASE64` | `.jks` 文件的 Base64（一整行） |
 | `SHELL_KEYSTORE_PASSWORD` | 密钥库密码 |
-| `SHELL_KEY_ALIAS` | `floatshell`（或你起的别名） |
-| `SHELL_KEY_PASSWORD` | 密钥密码 |
+| `SHELL_KEY_ALIAS` | 密钥别名，默认 `floatshell` |
+| `SHELL_KEY_PASSWORD` | 密钥密码（PKCS12 格式下与密钥库密码相同） |
 
-之后每次构建的 release 包即为已签名版。注意：debug 包和 release 包
-签名不同，互相覆盖安装前要先卸载旧的。
+**第 3 步：运行工作流并下载**
+
+Actions → **Build Android Shell APK** → **Run workflow**，跑完后在 Artifacts 下载 `float-shell-release`，
+解压得到已签名的 `app-release.apk`。
+
+工作流在构建前会校验这四项：只配置了一部分、Base64 不完整、密码或别名不对，都会在
+「Prepare signing keystore」这一步直接报错并说明原因，不会悄悄产出未签名包；构建后会用 `apksigner`
+校验签名，并在日志里打印证书 SHA-256 指纹（公开信息），可与生成页显示的指纹核对。
+密钥只在运行期间解码到临时目录，构建结束即删除；密码和密钥内容不会出现在日志里。
+
+注意：debug 包和 release 包签名不同，互相覆盖安装前要先卸载旧的。
+
+### 密钥保管
+
+- **`.jks` 和密码绝不能提交到仓库**（`.gitignore` 已忽略 `*.jks`、`*.keystore`），也不要发到聊天群、Issue 或公开网盘。
+- GitHub Secrets 只能写入、不能读回，**不能代替备份**。请把 `.jks` + 备份说明放进加密压缩包
+  （7-Zip / WinRAR 选 AES-256）或密码管理器附件，并至少再存一份离线副本（U 盘 / 移动硬盘）。
+- 以后更新 APK 必须用同一把密钥签名才能覆盖安装；密钥丢失只能换新密钥，用户需卸载重装（App 内数据会清空）。
+- 怀疑泄露时：删除四个 Secret，重新生成新密钥并更新 Secrets。
 
 ## 安装与首次设置
 
@@ -82,6 +115,7 @@ base64 -w0 shell.keystore   # 得到一长串 base64
 
 - **网页功能更新**：零成本。壳加载的是线上站点，Netlify 一部署，壳里即刻生效。
 - **APK 更新**：只有改壳本身（推送逻辑、原生能力）才需要重新构建安装，预期很少。
+  重新运行工作流即可，Secrets 不变，新包与旧包签名一致，可直接覆盖安装。
 
 ## 实现速览
 

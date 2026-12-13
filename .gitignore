@@ -28,3 +28,9 @@ tools/weixin-local-assistant/config.txt
 *.ts.net.crt
 *.ts.net.key
 /public/models/world-builder/
+
+# Android 签名密钥：绝不提交到仓库（见 android-shell/README.md「密钥保管」）
+*.jks
+*.keystore
+*-release-备份说明.txt
+android-shell/keystore.properties

@@ -11,10 +11,14 @@ on:
     branches: [main]
     paths: ["android-shell/**", ".github/workflows/android-shell.yml"]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    # 可选签名：仓库 Secrets 配置了 SHELL_KEYSTORE_BASE64 等四项时产出已签名 release
+    # 签名：仓库 Secrets 配置了 SHELL_KEYSTORE_BASE64 等四项时产出已签名 release；
+    # 四项都没配时 release 为未签名包；只配了一部分会直接报错。
     env:
       SHELL_KEYSTORE_BASE64: ${{ secrets.SHELL_KEYSTORE_BASE64 }}
       SHELL_KEYSTORE_PASSWORD: ${{ secrets.SHELL_KEYSTORE_PASSWORD }}
@@ -33,23 +37,99 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Decode keystore (optional)
-        if: ${{ env.SHELL_KEYSTORE_BASE64 != '' }}
+      # 解码并校验密钥库。不使用 set -x，任何密钥内容或密码都不会写入日志；
+      # GitHub 也会自动把 Secret 值在日志中打码。
+      - name: Prepare signing keystore
+        shell: bash
         run: |
-          echo "$SHELL_KEYSTORE_BASE64" | base64 -d > /tmp/shell.keystore
-          echo "SHELL_KEYSTORE_FILE=/tmp/shell.keystore" >> "$GITHUB_ENV"
+          set -euo pipefail
+          missing=()
+          for name in SHELL_KEYSTORE_BASE64 SHELL_KEYSTORE_PASSWORD SHELL_KEY_ALIAS SHELL_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -eq 4 ]; then
+            echo "::warning title=未配置签名::没有配置 SHELL_* 签名 Secrets，float-shell-release 将是未签名包（无法安装）。"
+            exit 0
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error title=签名 Secrets 不完整::缺少：${missing[*]}"
+            exit 1
+          fi
+
+          ks="$RUNNER_TEMP/shell-release.jks"
+          umask 077
+          if ! printf '%s' "$SHELL_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > "$ks" 2>/dev/null; then
+            echo "::error title=密钥解码失败::SHELL_KEYSTORE_BASE64 不是有效的 Base64，请重新完整粘贴。"
+            exit 1
+          fi
+          # 用与 Gradle 签名相同的 Java KeyStore API 校验：密钥库密码、别名、密钥密码
+          cat > "$RUNNER_TEMP/KeyCheck.java" <<'JAVA'
+          import java.io.FileInputStream;
+          import java.io.InputStream;
+          import java.security.Key;
+          import java.security.KeyStore;
+          public class KeyCheck {
+            public static void main(String[] args) {
+              String alias = System.getenv("SHELL_KEY_ALIAS");
+              KeyStore ks;
+              try (InputStream in = new FileInputStream(args[0])) {
+                ks = KeyStore.getInstance(KeyStore.getDefaultType());
+                ks.load(in, System.getenv("SHELL_KEYSTORE_PASSWORD").toCharArray());
+              } catch (Exception e) { System.exit(2); return; }
+              try {
+                if (!ks.isKeyEntry(alias)) System.exit(3);
+                Key key = ks.getKey(alias, System.getenv("SHELL_KEY_PASSWORD").toCharArray());
+                if (key == null) System.exit(3);
+              } catch (Exception e) { System.exit(4); }
+            }
+          }
+          JAVA
+          set +e
+          java "$RUNNER_TEMP/KeyCheck.java" "$ks" > /dev/null 2>&1
+          check=$?
+          set -e
+          rm -f "$RUNNER_TEMP/KeyCheck.java"
+          case "$check" in
+            0) ;;
+            2) echo "::error title=密钥库校验失败::无法打开密钥库：SHELL_KEYSTORE_PASSWORD 错误，或 SHELL_KEYSTORE_BASE64 内容不完整。"; exit 1 ;;
+            3) echo "::error title=密钥别名错误::密钥库中没有 SHELL_KEY_ALIAS 对应的私钥。"; exit 1 ;;
+            *) echo "::error title=密钥密码错误::SHELL_KEY_PASSWORD 无法解开该别名下的私钥。"; exit 1 ;;
+          esac
+          echo "SHELL_KEYSTORE_FILE=$ks" >> "$GITHUB_ENV"
+          echo "SHELL_RELEASE_SIGNED=true" >> "$GITHUB_ENV"
+          echo "签名密钥库已就绪。"
 
       - name: Build APKs
         run: gradle -p android-shell assembleDebug assembleRelease
+
+      - name: Verify release signature
+        if: ${{ env.SHELL_RELEASE_SIGNED == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="android-shell/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$apk" ]; then
+            echo "::error::没有找到已签名的 app-release.apk"
+            exit 1
+          fi
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)apksigner"
+          # 只输出证书的公开信息（DN 与 SHA-256 指纹），可与密钥生成页显示的指纹核对
+          "$apksigner" verify --print-certs "$apk" | grep -E '^Signer #1 certificate (DN|SHA-256 digest)'
+
+      - name: Remove keystore
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/shell-release.jks"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: float-shell-debug
           path: android-shell/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
       - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
           name: float-shell-release
           path: android-shell/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
